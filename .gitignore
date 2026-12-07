@@ -1,0 +1,8 @@
+/data/binkit_raw
+/data/lifted
+/data/prepared
+
+/runs/r0_seed0/model.pt
+/runs/r1_seed0/model.pt
+/runs/r2_seed0/model.pt
+/runs/r3_seed0/model.pt

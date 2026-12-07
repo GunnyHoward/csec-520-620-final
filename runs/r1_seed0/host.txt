@@ -1,0 +1,10 @@
+host: GunnyPC
+date: 2026-12-06 18:35:49
+NVIDIA GeForce RTX 3060 Ti, 8192 MiB, 621.47
+torch 2.15.0+cu132 cuda 13.2
+angr==10.0.8
+archinfo==10.0.8
+datasketch==2.0.0
+numpy==2.5.5
+pyvex==10.0.8
+torch==2.15.0+cu132

@@ -1,0 +1,13 @@
+# Pin to the versions you freeze in Week 1 (these are what the code was developed against).
+angr==10.0.8
+pyvex==10.0.8
+archinfo==10.0.8
+pyelftools==0.33
+capstone==5.0.9
+datasketch   # tested with 2.0.0
+orjson       # optional: faster JSON parsing in prepare.py
+scipy        # leakage.py
+numpy
+scikit-learn
+pyyaml
+# torch: install a CUDA build first from https://pytorch.org/get-started/locally/ (see README, 'Running on your NVIDIA GPU')

@@ -1,0 +1,52 @@
+# ---- representation / normalization decisions (resolve in Week 1; record here) ----
+norm:
+  const_max: 255          # keep literals with |value| <= const_max (applied to R1 immediates AND R2/R3 constants)
+  thunks: collapse        # collapse | drop   (condition-code thunks / flag Puts)
+  imark: drop             # drop | boundary
+  widths: preserve        # preserve | merge  (operation / type widths)
+lift:
+  opt_level: 0            # pyvex opt_level, fixed for every binary
+  max_inst: 99            # pyvex per-block instruction cap, fixed for every binary
+  min_instructions: 10    # minimum-size filter, in machine instructions
+  exclude_indirect: true  # coverage rule: drop functions with unresolved indirect jumps
+data:
+  select:                          # used by scripts/make_manifest.py; recorded with the experiment
+    root: data/binkit_raw          # extracted BinKit tree
+    regex: null                    # null = default filename pattern (see bcsd/binkit.py); override if inspect_dataset shows unparsed files
+    projects: []                   # [] = every project; or list project names (version stripped, e.g. coreutils)
+    programs_per_project: null       # deterministic subsample; null = all programs
+    seed: 0
+  manifest: data/manifest.csv      # path,project,program,compiler,opt,arch
+  lifted_dir: data/lifted
+  train_projects: [a2ps, binutils, bool, ccd2cue, coreutils, cpio, cppi, datamash, direvent, findutils, gdbm, glpk, gmp, gnu-pw-mgr, gzip, hello, inetutils, libmicrohttpd, macchanger, spell, tar, time]
+  val_projects: [gnudos, gsasl, gss, libidn, lightning, osip, recutils, xorriso]
+  test_projects: [cflow, dap, enscript, gawk, gcal, grep, gsl, libiconv, libtasn1, libtool, libunistring, nettle, patch, readline, sed, sharutils, texinfo, units, wdiff, which]
+  dedup_threshold: 0.9    # MinHash Jaccard threshold (record the value you use)
+  dedup_perms: 128
+tokens:
+  vocab_cap: 16000
+  max_len: 512
+  truncation: head        # head = keep first max_len tokens
+model:
+  layers: 6
+  d_model: 512
+  heads: 8
+  ffn: 2048
+train:
+  steps: 3000             # same for every condition (compute-limited budget; report as a limitation)
+  micro_batch: 96         # per-GPU-pass size; scripts/check_gpu.py finds the largest that fits your card
+  grad_checkpoint: false  # true = less VRAM, ~30% slower
+  batch: 64              # effective batch via GradCache
+  lr: 1.0e-4
+  warmup: 300
+  temperature: 0.07
+  weight_decay: 0.01
+  seeds: [0]              # single seed: no seed variance can be reported; CIs are bootstrap over queries only
+eval:
+  pool_sizes: [32, 4000]
+  max_queries: 5000       # per setting and config pair (cap for speed)
+  bootstrap: 1000
+  axes:                   # first value = query side, second = pool side (arch names must match the manifest)
+    archs: [x86_64, arm_64]        # BinKit names; first = query side
+    compilers: [gcc-8.2.0, clang-8.0]   # PIN exact versions (example picks; confirm both exist in your copy)
+    opts: [O0, O3]
