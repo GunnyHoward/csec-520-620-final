@@ -1,0 +1,525 @@
+
+\documentclass[conference]{IEEEtran}
+\IEEEoverridecommandlockouts
+
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{graphicx}
+\usepackage{textcomp}
+\usepackage{xcolor}
+\usepackage{array}
+\usepackage{url}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.16}
+\usepackage{hyperref}
+\usepackage{float}
+
+
+\begin{document}
+
+\title{Controlled Comparison of Input Representations for Learned Binary Code Similarity Detection}
+
+\author{\IEEEauthorblockN{Gunny Howard}
+\IEEEauthorblockA{Department of Cybersecurity\\
+Rochester Institute of Technology\\
+Rochester, NY, USA\\
+gwh9045@rit.edu}}
+
+\maketitle
+
+%==============================================================
+\begin{abstract}
+Binary code similarity detection (BCSD) is an important process that forms the foundation of malware, vulnerability, and patch analysis. Learned BCSD approaches have become increasingly dependent on IR-based inputs for effective outputs. Prior work has looked only into introducing new input representations, alongside a new model and pipeline, leaving reported gains unable to be attributed to the representation alone. This paper presents a controlled comparison of four representation types: raw bytes, normalized disassembly, linear VEX IR, and VEX IR with CFG structure, all encoded by the same transformer and trained on the same BinKit subset. The performance of each representation is evaluated with function-level, static BCSD over three conditions: cross-optimization, cross-compiler, and cross-architecture. Evaluation uses Recall@1 over a fixed candidate pool of 4,000 functions, with bootstrap confidence intervals over queries from a single training seed. Normalized disassembly achieved the highest Recall@1 in all three conditions (0.347, 0.623, and 0.545), exceeding linear VEX IR by 22.6 to 26.9 points. Adding control-flow tokens to VEX IR changed Recall@1 by less than one point in the cross-optimization and cross-compiler conditions and lowered it by 5.2 points in the cross-architecture condition. These comparisons carry a major confound: 93\% of R2 and R3 test sequences exceeded the 512-token input limit and were truncated, against 23\% for R1. A classifier recovered the source architecture from normalized R1, R2, and R3 sequences with 94.7\%, 99.1\%, and 99.0\% accuracy. Under a fixed 512-token budget, normalized disassembly was the strongest input, and the IR deficit appears tied largely to truncation: on queries whose inputs fit, the lead of disassembly over linear VEX IR narrows to 4.8 points and reverses slightly in the cross-architecture condition.
+\end{abstract}
+
+\begin{IEEEkeywords}
+binary code similarity detection, intermediate representation, VEX, control-flow graph, transformer, reproducibility
+\end{IEEEkeywords}
+
+%==============================================================
+\section{Introduction}\label{sec:intro}
+%==============================================================
+Binary code similarity detection is the process of comparing compiled binary code to determine if any two sections, functions, or programs perform similar or identical tasks. BCSD forms the core of several applications, being used for malware analysis, vulnerability searching, patch analysis, and even for plagiarism or license violation detection. The struggles of BCSD come with the loss of high-level semantics during compilation, compiler variations, architecture diversity, and scale and search space complexity.
+
+BCSD originally relied on hand-crafted features and syntactic differencing before evolving into the learned-based methodology commonly seen today. The shift towards learned features has made BCSD more viable for the security uses discussed previously, but a number of issues still persist regarding losses from compilation \cite{CHANG20254345}. This has pushed learned BCSD to move towards intermediate representations as inputs, abstracting away from architecture-specific details and bridging the gap between low-level machine code and high-level program semantics \cite{venkatakeerthy2025vexir2vec,collyer2023faserbinarycodesimilarity}.
+
+The gap in existing literature results from a lack of isolation when measuring the impacts intermediate representations have on the performance of BCSD. Prior studies introduce new representations together with a new model, training objective, and pipeline. The subsequent results thus cannot be attributed exclusively to the representation alone. Likewise, while some existing comparisons between representations do control the dataset and metric, they do not maintain the model and input.
+
+This paper examines how different input representations affect learned BCSD under three increasingly divergent compilation conditions: cross-optimization, cross-compiler, and cross-architecture. Our hypothesis (H1) was that intermediate representations would increase performance in cross-architecture settings and offer little advantage in same-architecture settings. The reasoning was that abstracting away from architecture details makes syntactic and instructional mismatches between architectures less frequent, which should benefit models with IR inputs.
+
+We analyzed the performance of four representations: raw bytes, normalized disassembly, VEX IR, and VEX IR with CFG structure. The model, lifter, BinKit subset, number of training steps per condition, lifter version, lifter opt\_level, and lifter maximum-instruction settings were kept static across conditions, with the pyvex version recorded. Our primary metric is Recall@1, with MRR and Recall@10 as secondary metrics, over a fixed candidate pool under cross-optimization, cross-compiler, and cross-architecture conditions. To protect against data leakage, splits were made at the project level, before deduplication. Near-duplicates were removed, symbols were used for function boundaries only, and we verified that no function appears in both splits before any full run.
+
+This paper is divided into six sections. Section~\ref{sec:intro} was an introduction of relevant topics and the goals of this paper, Section~\ref{sec:background} will cover background and related work on the topic, Section~\ref{sec:design} will outline the experimental design, Section~\ref{sec:results} will report the results for each condition, Section~\ref{sec:discussion} will be a discussion of our results and a comparison to our expected findings, and Section~\ref{sec:conclusion} will consist of a final conclusion and notes on future work for this topic.
+
+%==============================================================
+\section{Background and Related Work}\label{sec:background}
+%==============================================================
+Binary code similarity detection (BCSD) compares two binary functions to determine if they were compiled from the same source function. In this work, we focus exclusively on a static, function-level setting. We can represent this setup using a learned encoder $f$, which maps a function's input representation $x$ to a fixed-length embedding $f(x)$. Given a query function $q$ and a candidate pool $\mathcal{P}$ (containing a single true match $p^{+}$ along with many decoy functions) the model ranks each candidate $p \in \mathcal{P}$ using the cosine similarity between $f(q)$ and $f(p)$. A query is considered successful if $p^{+}$ is ranked highest. Following the evaluation protocol established by jTrans \cite{wang2022jtrans}, we report Recall@1 as our primary metric, with MRR and Recall@10 as secondary metrics.
+
+We define two binary functions as a true match if they share the same project, program (executable), and source function name, with function symbols being used only to identify function boundaries and construct this ground truth. The program is part of the key because names such as \texttt{main} recur across the programs of a project. With this in mind, compiling the same source function under different configurations can produce drastically different binaries. As such, we evaluate each model along varied compilation axes, following the BinKit benchmark \cite{kim2022binkit}:
+\begin{itemize}
+\item \textbf{Optimization level:} higher optimization levels reorder, merge, or eliminate instructions, unroll loops, and inline callees (resulting in altered instruction counts and control flow).
+\item \textbf{Compiler:} different compilers select different instructions, basic block layouts, and optimization passes, even at nominal matching levels.
+\item \textbf{Architecture:} differences in instruction set architectures (ISAs), register availability, calling conventions, and flag semantics change the underlying assembly vocabulary entirely.
+\end{itemize}
+
+\subsection{Learned BCSD Models}
+Early learned approaches model binary functions as graphs. For example, Gemini \cite{xu2017gemini} uses a graph neural network on attributed control-flow graphs (CFGs) to map functions from the same source close together in the embedding space. Later sequence-based models move away from graphs: SAFE \cite{massarelli2019safe} applies self-attention to linear instruction sequences without a CFG, while jTrans \cite{wang2022jtrans} deploys a transformer over assembly code that encodes jump targets to preserve control flow after linearization. jTrans also introduced the BinaryCorp dataset and the pool-based Recall@1 and MRR evaluation that we adopt for this project.
+
+The third archetype of models focuses on learning representations directly from assembly: Asm2Vec \cite{ding2019asm2vec} generates function embeddings by sampling paths through a CFG, PalmTree \cite{li2021palmtree} pretrains embeddings using self-supervised learning, and InnerEye \cite{zuo2019innereye} looks at cross-ISA similarity as a sequence translation problem.
+
+Since these prior systems differ across architectures, training objectives, and input, their published results cannot isolate the impact of any single component. We build upon this literature by adopting jTrans' transformer architecture, contrastive learning objective, and pool-based metrics. We chose to omit PalmTree-style pretraining across all experimental conditions to eliminate it as a confounding variable.
+
+\subsection{Input Representations}
+\textbf{Raw Bytes.} The simplest input is the function's machine-code bytes, tokenized at the byte level. It requires only function boundaries, with no disassembler or lifter, so we use it as a floor baseline (R0).
+
+\textbf{Normalized Disassembly.} Most learned systems operate on disassembled instructions after normalization. Common practice, as in SAFE and Asm2Vec, is to mask immediates, addresses, and symbol names while keeping mnemonics and operand classes. This reduces vocabulary size and removes build-specific values that would otherwise be misleading signals. Tokens remain architecture-specific, since x86-64 and AArch64 share almost no mnemonics or register names (R1).
+
+\textbf{Lifted IR.} An intermediate representation translates machine instructions into a common, lower-level language, so instructions from different ISAs can map to the same operations. We use VEX, which originated in Valgrind \cite{nethercote2007valgrind} and is exposed to static analysis through angr and pyvex \cite{shoshitaishvili2016}. Relevant features include SSA-like temporaries, explicit register reads and writes, and lazy computation of condition flags. These shape our normalization in Section~\ref{sec:design}. VEX is not the only IR used for BCSD. FASER \cite{collyer2023faserbinarycodesimilarity} uses radare2's ESIL, and Ghidra P-code is another widely used option. Each has its own operation set and register modeling, so findings about one IR may not transfer to others, which we note as a limitation (R2).
+
+\textbf{CFG-augmented Inputs.} Gemini \cite{xu2017gemini} is the primary example of control-flow structure as model input, and jTrans \cite{wang2022jtrans} shows that jump information can be injected into a sequence model. We follow the second route, serializing VEX IR with block-boundary and successor tokens in a fixed traversal order, so the same transformer can consume it (R3).
+
+\subsection{IR-based BCSD}
+Several recent systems adopt IR inputs. VexIR2Vec \cite{venkatakeerthy2025vexir2vec} builds architecture-neutral embeddings from VEX IR and is the closest prior work to ours. FASER \cite{collyer2023faserbinarycodesimilarity} uses radare2 ESIL with a long-document transformer. Shang et al.\ \cite{shang2024binarycodesimilaritydetection} apply graph contrastive learning to intermediate representations. Each of these papers introduces a representation together with a new model or training pipeline. A reported improvement over a baseline therefore reflects the combined change, and the contribution of the IR itself is unclear. Our study keeps the model fixed. It also differs from VexIR2Vec in using a single transformer for all four inputs and in testing how the IR advantage changes with the type of compilation divergence.
+
+\subsection{Prior Comparisons}
+Marcelli et al.\ \cite{marcelli2022} compare several learned BCSD systems on a shared dataset and protocol, which establishes a fair evaluation footing. The systems still differ in both model and input, so their results cannot say which input is better in isolation. Haq and Caballero \cite{haq2021} provide a broad taxonomy by input features, granularity, and use case. We use it to place our four representations and to justify our function-level, static scope. Kim et al.\ \cite{kim2022binkit} contribute BinKit, which varies compiler, optimization level, architecture, and obfuscation and analyzes which features survive those changes.
+
+There is, to our knowledge, no existing study that fixes the model, training procedure, data, and metrics and varies only the input representation across optimization, compiler, and architecture changes. This is the gap our study addresses.
+
+\subsection{Evaluation Pitfalls}
+There are two primary issues that our design choices have been made around. First, near-duplicate code inflates the performance of machine-learning models of code when similar examples appear in both training and test sets \cite{allamanis2019}. BCSD corpora are especially exposed, since the same library is often vendored across many projects. We therefore split at the project-level and then remove near-duplicates before training and evaluation.
+
+Second, function inlining breaks the one-to-one correspondence between source functions and binary functions that BCSD ground truth assumes \cite{jia2023inlining}. The effect is strongest at higher optimization levels, so it is most relevant to our cross-optimization setting. We cannot remove this noise, since it comes from the compiler and not from our pipeline. It affects every representation, so it should not favor one representation by construction, and we examine its effect on the comparison in Section~\ref{sec:res-err}. We discuss its effect on absolute scores in Section~\ref{sec:discussion}.
+
+\subsection{Scope Boundary}
+This study looks at static, function-level BCSD from binary code only. Dynamic approaches such as Trex \cite{pei2020trex}, which learns from micro-traces, require execution and are excluded. We also exclude source-code inputs and decompiled pseudo-C, which depend on additional tooling and would add further variables. These choices keep the comparison focused on what a static model can learn from the binary itself.
+
+%==============================================================
+\section{Experimental Design}\label{sec:design}
+%==============================================================
+We compare four input representations for static, function-level BCSD while holding all other conditions fixed. Each binary function is extracted from a BinKit subset, converted into four token sequences (R0 to R3), and encoded by an identical transformer trained with the same contrastive objective, step count, and data. The trained encoders are then evaluated under three settings that each vary one compilation axis: optimization level, compiler, and architecture. Only the input representation differs between conditions.
+
+\subsection{Representations}\label{sec:repr}
+Table~\ref{tab:conditions} summarizes the four conditions, all derived from the same function boundaries, so any difference in results comes from the representation and not from the function set.
+
+\begin{table}[H]
+\caption{Representation Conditions}
+\label{tab:conditions}
+\centering
+\small
+\begin{tabular}{|l|p{0.75in}|p{1.75in}|}
+\hline
+\textbf{ID} & \textbf{Input} & \textbf{Construction} \\ \hline
+R0 & Raw bytes & Function machine-code bytes; byte-level tokens \\ \hline
+R1 & Normalized disassembly & Capstone disassembly; addresses and large immediates masked; mnemonics, register classes, and small constants kept \\ \hline
+R2 & Linear VEX IR & pyvex statements in address order, normalized per Table~\ref{tab:vex} \\ \hline
+R3 & VEX IR + CFG & R2 block tokens in depth-first order from the entry block, plus block-boundary and successor tokens \\ \hline
+\end{tabular}
+\end{table}
+
+\subsection{VEX Normalization Specification}\label{sec:vexnorm}
+Raw VEX contains build-specific values and architecture-specific names that would let a model separate functions by compilation configuration and not by what they compute. Following the VEX design \cite{nethercote2007valgrind}, our normalization (Table~\ref{tab:vex}) addresses each source of such variation. The same small-constant rule is applied to R1 immediates, so that R1 and R2 carry the same constant information.
+
+\begin{table*}[t]
+\caption{VEX Normalization Specification (R2 and R3)}
+\label{tab:vex}
+\centering
+\small
+\begin{tabular}{|p{1.25in}|p{5.4in}|}
+\hline
+\textbf{Source} & \textbf{Treatment} \\ \hline
+Temporaries & Renumbered canonically by first appearance within each basic block, removing dependence on lifter-internal numbering \\ \hline
+Register Get/Put & Abstracted to classes (stack pointer, frame pointer, instruction pointer, flags, vector, general-purpose), never raw offsets or register names, to limit architecture-specific tokens; writes to the instruction pointer are dropped \\ \hline
+Condition-code thunks & Helper calls that compute lazy flag values are collapsed to a single \texttt{FLAGS\_CALC} token, and writes to flag registers are kept as flag-class writes; VEX flag handling differs substantially between ISAs, so this choice affects cross-architecture behavior \\ \hline
+IMark statements & Dropped % VERIFY: your earlier draft said "replaced by one boundary token"; the default config (norm.imark) drops them. Match this cell to the value you actually used.
+\\ \hline
+Constants & Constants with magnitude at most 255 are kept as literals; larger values are masked as \texttt{CONST}, and jump targets as \texttt{ADDR} \\ \hline
+Calls & Reduced to a single \texttt{CALL} token, with callee names and addresses masked \\ \hline
+Operation widths & Operation names keep their bit-width (for example, 32-bit and 64-bit additions remain distinct tokens) \\ \hline
+\end{tabular}
+\end{table*}
+
+\subsection{Dataset}\label{sec:dataset}
+\textbf{Corpus:} We use a subset of BinKit \cite{kim2022binkit}: 50 projects (247 programs) compiled with GCC 8.2.0 and Clang 8.0 at O0 and O3 for x86-64 and AArch64. This yields 8 build configurations per program (2 compilers $\times$ 2 optimization levels $\times$ 2 architectures), or 1,976 binaries.
+
+\textbf{Ground Truth:} Two functions are a match if they share the same project, program, and source function name, recovered from symbols. Symbols are read from the BinKit binaries only to locate function boundaries and construct labels, and no symbol name or string table content appears in any token sequence. Functions whose address carries more than one symbol name (aliases) are skipped, because alias sets differ between builds and would make the label unreliable.
+
+\textbf{Splits and Filtering:} We apply three steps in order: 1) Minimum-size filter, removing functions with fewer than 10 machine instructions in any build, since very small functions are nearly indistinguishable; 2) Project-level split into train, validation, and test sets, so no project appears in more than one set (22 training, 8 validation, and 20 test projects) Splits were chosen by deterministically assigning projects to the test, validation, and training sets by measuring project weight by distinct symbol-table function names until each split's target share of total distinct functions is reached without inspecting model results; 3) Near-duplicate removal using MinHash (128 permutations) over 3-gram shingles of the R1 token sequence, with a Jaccard similarity threshold of 0.9, to address the duplication effects described by Allamanis \cite{allamanis2019}. Duplicates are removed within each split, and validation and test functions that near-duplicate a training function are also removed. This step removed 77.7\% of the training groups (51,380 to 11,449), 48.9\% of the validation groups (7,206 to 3,681), and 52.5\% of the test groups (12,783 to 6,074).
+
+\textbf{Coverage Rule:} We evaluate only on functions for which all four representations can be produced, so every condition is scored on the same function set. A function survives only if every one of its builds lifted and disassembled successfully, passed the size filter, and contained no unresolved indirect jumps. Functions with a duplicate name inside a single build configuration are excluded as ambiguous. We report the excluded fraction per architecture in Section~\ref{sec:res-cov}.
+
+\subsection{Lifting Pipeline}\label{sec:lifting}
+Function addresses and sizes are read from each binary with pyelftools.\footnote{\url{https://github.com/eliben/pyelftools}} Each function is lifted block by block with \texttt{pyvex.lift} \cite{angrdocs}. We recover control-flow edges by following direct jumps that stay within the function's address range. Functions containing indirect jumps whose targets cannot be resolved are excluded under the coverage rule. The \texttt{opt\_level} (0) and maximum-instruction setting (99 instructions per block) are fixed across all binaries and architectures, and we record the pyvex and archinfo versions (both 10.0.8). Because pyvex ends a block when it reaches the instruction limit and at call instructions, R3 block boundaries do not always coincide with compiler basic blocks and may differ between ISAs. We return to this in Section~\ref{sec:disc-cfg}.
+
+\subsection{Model and Training}\label{sec:model}
+All four conditions use the same encoder and training procedure.
+
+\textbf{Architecture:} A 6-layer transformer encoder with $d_{model}=512$, 8 attention heads, and a feed-forward dimension of 2048, without dropout. A function embedding $f(x)\in\mathbb{R}^{512}$ is obtained by mean pooling over token outputs.
+
+\textbf{Tokenization:} Each representation has its own vocabulary, capped at 16k tokens. R0 uses the 256 byte values plus padding and unknown tokens (258 tokens), R1 has 828 tokens, and R2 and R3 have 1,985 and 2,244 tokens. The maximum sequence length is 512, and longer inputs are truncated, with the first 512 tokens being kept. Truncation rates are reported per representation.
+
+\textbf{Objective:} We train with the InfoNCE loss. For a query $q$, its true match $p^{+}$, and a set of negatives $\mathcal{N}$:
+\begin{equation}
+\mathcal{L} = -\log \frac{\exp(s(q,p^{+})/\tau)}{\exp(s(q,p^{+})/\tau) + \sum_{p^{-}\in\mathcal{N}}\exp(s(q,p^{-})/\tau)}
+\end{equation}
+where $s(\cdot,\cdot)$ is cosine similarity and $\tau = 0.07$. The loss is averaged over both directions of each pair. Each training step samples 128 distinct functions, and for each one two of its builds (any two, regardless of which compilation axis they differ in) form the positive pair. Negatives are the other functions in the batch, so the same source function compiled under different configurations is never used as a negative, avoiding false negatives.
+
+\textbf{Optimization:} AdamW with learning rate $10^{-4}$, weight decay 0.01, 300 warmup steps, cosine decay, and gradient-norm clipping at 1.0, in bf16 mixed precision. Micro-batches of 96 sequences are combined into an effective batch of 128 using GradCache \cite{gao2021gradcache}. Every condition is trained for 3,000 steps on a single NVIDIA RTX 3060 Ti (8 GB), with a single random seed.
+
+\subsection{Evaluation}\label{sec:eval}
+\textbf{Settings:} Each setting varies exactly one compilation axis (Table~\ref{tab:eval}). A setting is evaluated over every pair of configurations that differ only in that axis (for example, cross-optimization is evaluated for each of the four architecture and compiler combinations), and the scores pool all queries.
+
+\begin{table}[H]
+\caption{Evaluation Settings}
+\label{tab:eval}
+\centering
+\small
+\begin{tabular}{|p{0.95in}|p{2.0in}|}
+\hline
+\textbf{Setting} & \textbf{Query vs.\ pool} \\ \hline
+Cross-optimization & Same architecture and compiler, O0 vs.\ O3 \\ \hline
+Cross-compiler & Same architecture and optimization, GCC vs.\ Clang \\ \hline
+Cross-architecture & x86-64 vs.\ AArch64, same compiler and optimization \\ \hline
+\end{tabular}
+\end{table}
+
+\textbf{Pools:} For each query, the candidate pool contains its true match and distractors sampled from other functions of the target configuration. We use a pool of 4,000 functions and a smaller pool of 32 functions, with pools fixed in advance and identical across conditions. The 10,000-function pool used by jTrans could not be used, because each configuration of our test split holds only 4,530 to 5,878 functions. At most 5,000 queries are drawn from each configuration pair.
+
+\textbf{Metrics:} Recall@1 is the primary metric. MRR and Recall@10 are secondary metrics. Scores follow the pool-based protocol of jTrans \cite{wang2022jtrans}.
+
+\textbf{Statistics:} We report bootstrap 95\% confidence intervals over queries (1,000 resamples). Each condition is trained with a single seed, so seed variance is not reported, and the intervals capture query sampling only. To test H1, we compare representations with a paired bootstrap over the same queries and report the paired effect size $d_z$ (the mean paired difference divided by the standard deviation of the differences). The combined all-axes setting is excluded for scope.
+
+\subsection{Sanity Checks}\label{sec:sanity}
+\textbf{Architecture Leakage:} We train a small classifier to predict the source architecture from token sequences. High accuracy means normalization leaves architecture-specific signals that could shortcut cross-architecture matching, and we report the result either way. \textbf{Split and batch verification:} Before any full run, we verify that no function appears in both train and test sets and that no batch contains a same-function pair treated as a negative.
+
+\subsection{Threats to Validity}\label{sec:threats}
+\textbf{Internal:} Normalization choices may favor one representation. We fix them before training and report the leakage check. Length and truncation may penalize representations that produce longer sequences. We report truncation rates, but we did not run a length-matched control (Section~\ref{sec:limitations}). Hyperparameter tuning may favor the condition tuned on. We used fixed hyperparameters. Ground-truth noise from function inlining breaks the one-to-one correspondence assumed by BCSD labels \cite{jia2023inlining}, mostly at O3. We cannot remove it. It affects scores in every condition, and we examine its effect on the representation comparison in the error analysis.
+
+\textbf{External:} We use one lifter (VEX), so results may not transfer to other IRs such as radare2 ESIL, used by FASER \cite{collyer2023faserbinarycodesimilarity}, or Ghidra P-code. We use one model family, one corpus, and two architectures, so conclusions about other models or ISAs are untested. Findings reflect the BinKit compilation settings and may not generalize to obfuscated or differently configured builds.
+
+%==============================================================
+\section{Results}\label{sec:results}
+%==============================================================
+This section reports the outcome of the experiments described in Section~\ref{sec:design}. We first describe lifting outcomes and coverage (Section~\ref{sec:res-cov}), then the main comparison of the four representations (\ref{sec:res-main}) and the test of H1 (\ref{sec:res-h1}). We then report the architecture-leakage check (\ref{sec:res-leak}), and an error analysis (\ref{sec:res-err}). All scores are Recall@1 over the 4,000-function pool from a single training seed, with bootstrap 95\% confidence intervals computed over queries, unless noted. All four representations are scored on the same function set, defined by the coverage rule in Section~\ref{sec:dataset}. Interpretation and discussion of results is covered in Section~\ref{sec:discussion}.
+
+\subsection{Lifting and Coverage}\label{sec:res-cov}
+Table~\ref{tab:coverage} reports lifting outcomes by architecture. Of 327,059 function builds extracted from the x86-64 binaries and 333,378 from the AArch64 binaries, 0.6\% (1,957) failed to lift on x86-64 and none failed on AArch64. Functions containing unresolved indirect jumps made up 4.0\% and 2.3\% of builds respectively, and were excluded. After applying the coverage rule, which also removes functions that fail the size filter or lack a complete set of builds, 34.1\% of x86-64 builds and 33.3\% of AArch64 builds were excluded. After near-duplicate removal, the training split holds 11,449 function groups (69,931 builds), the validation split 3,681 groups (24,600 builds), and the test split 6,074 groups (41,788 builds). The test builds are spread over the eight build configurations, with 4,530 to 5,878 per configuration. Near-duplicate removal discarded more than half of the groups in every split (Section~\ref{sec:dataset}), so the final corpus is much smaller than the extraction counts suggest.
+
+\begin{table}[H]
+\caption{Lifting Outcomes and Coverage (function builds)}
+\label{tab:coverage}
+\centering
+\small
+\begin{tabular}{|l|c|c|}
+\hline
+\textbf{Metric} & \textbf{x86-64} & \textbf{AArch64} \\ \hline
+Functions extracted & 327,059 & 333,378 \\ \hline
+Lift failures & 1,957 (0.6\%) & 0 (0.0\%) \\ \hline
+Unresolved indirect jumps & 13,067 (4.0\%) & 7,561 (2.3\%) \\ \hline
+Excluded by coverage rule & 111,371 (34.1\%) & 111,023 (33.3\%) \\ \hline
+\end{tabular}
+\end{table}
+
+\begin{table}[H]
+\caption{Sequence Length and Truncation at 512 Tokens}
+\label{tab:length}
+\centering
+\small
+\begin{tabular}{|l|c|c|c|c|}
+\hline
+\textbf{Input} & \textbf{Median len.\ (train)} & \multicolumn{3}{c|}{\textbf{Truncated (\%)}} \\ \cline{3-5}
+ & & Train & Val & Test \\ \hline
+R0 & 260 & 26.5 & 27.2 & 33.2 \\ \hline
+R1 & 189 & 18.0 & 18.5 & 23.2 \\ \hline
+R2 & 1,690 & 88.9 & 91.9 & 92.8 \\ \hline
+R3 & 1,762 & 89.7 & 92.5 & 93.3 \\ \hline
+\end{tabular}
+\end{table}
+
+Sequence lengths differ greatly across representations (Table~\ref{tab:length}). The median training sequence is 189 tokens for R1 but 1,690 for R2 and 1,762 for R3, roughly nine times longer. With the first 512 tokens kept, 92.8\% of R2 and 93.3\% of R3 test sequences are truncated, against 23.2\% for R1 and 33.2\% for R0. The median R2 sequence is therefore cut to about 30\% of its length, and R3 adds its block and successor tokens only where they fall in the retained prefix. The main comparison between R1 and the two IR conditions is thus also a comparison between nearly complete and mostly truncated inputs, and Table~\ref{tab:main} cannot separate the two effects.
+
+\subsection{Main Results}\label{sec:res-main}
+Table~\ref{tab:main} gives Recall@1 for each representation under each evaluation setting, for pool sizes of 4,000 and 32. MRR and Recall@10 for the 4,000 pool appear in Table~\ref{tab:secondary}. The settings are scored on 18,018 (cross-optimization), 18,749 (cross-compiler), and 19,165 (cross-architecture) queries.
+
+\begin{table*}[t]
+\caption{Recall@1 by Representation and Setting. Single seed; bootstrap 95\% CI over queries in brackets (intervals for the 32-function pool were not computed).}
+\label{tab:main}
+\centering
+\small
+\begin{tabular}{|l|ccc|ccc|}
+\hline
+ & \multicolumn{3}{c|}{\textbf{Pool = 4,000}} & \multicolumn{3}{c|}{\textbf{Pool = 32}} \\ \hline
+\textbf{Input} & Cross-opt & Cross-comp & Cross-arch & Cross-opt & Cross-comp & Cross-arch \\ \hline
+R0 & 0.125 [0.121, 0.130] & 0.362 [0.355, 0.369] & 0.215 [0.209, 0.220] & 0.694 & 0.883 & 0.820 \\ \hline
+R1 & \textbf{0.347} [0.340, 0.353] & \textbf{0.623} [0.616, 0.631] & \textbf{0.545} [0.539, 0.553] & \textbf{0.831} & \textbf{0.948} & \textbf{0.943} \\ \hline
+R2 & 0.095 [0.091, 0.099] & 0.354 [0.347, 0.361] & 0.320 [0.313, 0.327] & 0.591 & 0.836 & 0.844 \\ \hline
+R3 & 0.102 [0.098, 0.106] & 0.360 [0.353, 0.367] & 0.268 [0.262, 0.275] & 0.599 & 0.833 & 0.793 \\ \hline
+\end{tabular}
+\end{table*}
+
+\begin{table}[H]
+\caption{MRR and Recall@10, Pool = 4,000. Single seed.}
+\label{tab:secondary}
+\centering
+\small
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{|l|ccc|ccc|}
+\hline
+ & \multicolumn{3}{c|}{\textbf{MRR}} & \multicolumn{3}{c|}{\textbf{Recall@10}} \\ \hline
+\textbf{Input} & Opt & Comp & Arch & Opt & Comp & Arch \\ \hline
+R0 & 0.209 & 0.477 & 0.327 & 0.380 & 0.702 & 0.555 \\ \hline
+R1 & 0.448 & 0.712 & 0.646 & 0.639 & 0.871 & 0.836 \\ \hline
+R2 & 0.161 & 0.451 & 0.425 & 0.288 & 0.636 & 0.630 \\ \hline
+R3 & 0.172 & 0.454 & 0.367 & 0.304 & 0.636 & 0.558 \\ \hline
+\end{tabular}
+\end{table}
+
+Averaged across settings, the ordering of representations is R1 (0.505), R2 (0.256), R3 (0.243), and R0 (0.234). The bootstrap intervals are at most 1.5 points wide, and R1 leads every other representation by at least 22 points in every setting. The gaps among R0, R2, and R3 are much smaller (0.2 to 10.5 points), and because each condition has a single seed, we cannot separate the smaller gaps from training variation.
+
+Performance is the lowest in the cross-optimization setting and highest in the cross-compiler setting for every representation at pool size 4,000. At pool size 32 the same holds, except that R2 scores highest in the cross-architecture setting (0.844 versus 0.836). Moving from the 32-function to the 4,000-function pool lowers Recall@1 by 32.5 to 60.5 points. R1 remains first in every setting, but the order of the others changes in two settings: R2 and R3 swap in cross-compiler (by 0.2 points at pool size 32), and R0 and R3 swap in cross-architecture.
+
+MRR and Recall@10 agree with Recall@1 in the ordering of representations in all three settings (R2 and R3 tie within 0.1 points in cross-compiler Recall@10). The raw-byte baseline R0 has the lowest average score, but it is the lowest-scoring representation only in the cross-architecture setting. In cross-optimization and cross-compiler, both R2 and R3 score below R0.
+
+\subsection{Per-Setting Analysis and Test of H1}\label{sec:res-h1}
+H1 predicts that the advantage of IR over disassembly is largest in the cross-architecture setting and small in same-architecture settings. We test it using the paired Recall@1 differences in Table~\ref{tab:h1}. Each difference is computed over the same queries, with a paired bootstrap 95\% confidence interval and the paired effect size $d_z$. We use the R2 $-$ R1 difference as the primary measure of IR advantage, since both representations are linear and differ only in whether the input is assembly or lifted IR. Figure~\ref{fig:h1gap} plots this difference by setting.
+
+\begin{table*}[t]
+\caption{Paired Recall@1 Differences, Pool = 4,000. Mean difference [bootstrap 95\% CI] and paired effect size $d_z$.}
+\label{tab:h1}
+\centering
+\small
+\begin{tabular}{|l|c|c|c|}
+\hline
+\textbf{Comparison} & \textbf{Cross-opt} & \textbf{Cross-comp} & \textbf{Cross-arch} \\ \hline
+R2 $-$ R1 & $-$0.252 [$-$0.259, $-$0.244], $d_z=-0.49$ & $-$0.269 [$-$0.278, $-$0.260], $d_z=-0.45$ & $-$0.226 [$-$0.233, $-$0.216], $d_z=-0.37$ \\ \hline
+R3 $-$ R2 & $+$0.007 [$+$0.002, $+$0.012], $d_z=0.02$ & $+$0.006 [$-$0.001, $+$0.012], $d_z=0.01$ & $-$0.052 [$-$0.058, $-$0.045], $d_z=-0.11$ \\ \hline
+R1 $-$ R0 & $+$0.222 [$+$0.214, $+$0.228], $d_z=0.43$ & $+$0.262 [$+$0.253, $+$0.270], $d_z=0.44$ & $+$0.331 [$+$0.323, $+$0.339], $d_z=0.57$ \\ \hline
+\end{tabular}
+\end{table*}
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  ybar, width=\columnwidth, height=5.4cm,
+  symbolic x coords={Cross-opt,Cross-comp,Cross-arch},
+  xtick=data, ymin=-0.32, ymax=0.03,
+  ylabel={Recall@1 difference (R2 $-$ R1)},
+  bar width=20pt, enlarge x limits=0.25,
+  extra y ticks=0, extra y tick labels={},
+  extra y tick style={grid=major, grid style={black, thin}},
+  ylabel style={font=\small}, tick label style={font=\small},
+]
+\addplot+[fill=gray!50, draw=black, error bars/.cd, y dir=both, y explicit, error bar style={black}]
+  coordinates {
+    (Cross-opt,-0.252)  += (0,0.008) -= (0,0.007)
+    (Cross-comp,-0.269) += (0,0.009) -= (0,0.009)
+    (Cross-arch,-0.226) += (0,0.010) -= (0,0.007)
+  };
+\end{axis}
+\end{tikzpicture}
+\caption{IR advantage (R2 $-$ R1 Recall@1, pool = 4,000) by evaluation setting. Error bars show bootstrap 95\% CIs.}
+\label{fig:h1gap}
+\end{figure}
+
+\textbf{Cross-optimization:} R2 $-$ R1 is $-0.252$ (CI $[-0.259, -0.244]$). R3 $-$ R2 is $+0.007$ (CI $[+0.002, +0.012]$). \textbf{Cross-compiler:} R2 $-$ R1 is $-0.269$ (CI $[-0.278, -0.260]$). R3 $-$ R2 is $+0.006$ (CI $[-0.001, +0.012]$). \textbf{Cross-architecture:} R2 $-$ R1 is $-0.226$ (CI $[-0.233, -0.216]$). R3 $-$ R2 is $-0.052$ (CI $[-0.058, -0.045]$). \textbf{Value of normalized disassembly over raw bytes:} R1 $-$ R0 is $+0.222$ (CI $[+0.214, +0.228]$), $+0.262$ (CI $[+0.253, +0.270]$), and $+0.331$ (CI $[+0.323, +0.339]$) in the three settings.
+
+\textbf{H1 verdict:} Not supported. R2 does not outperform R1 in any setting, including cross-architecture, where R2 $-$ R1 is $-0.226$. The R1 lead is smallest in the cross-architecture setting ($-0.226$ versus $-0.252$ and $-0.269$), and the cross-architecture interval does not overlap those of the other two settings, but the sign of the difference never reverses. R2 exceeds R0 only in the cross-architecture setting (0.320 versus 0.215; point estimates).
+
+\textbf{CFG structure:} Adding control-flow tokens (R3) does not change Recall@1 relative to R2 in cross-optimization and cross-compiler (differences below one point, $d_z \leq 0.02$), and reduces it in cross-architecture ($-0.052$, CI $[-0.058, -0.045]$).
+
+\subsection{Architecture Leakage}\label{sec:res-leak}
+Table~\ref{tab:leakage} reports the accuracy of a classifier trained to predict the source architecture from token sequences (20,000 training and 20,000 test sequences); chance 50.2\%; A logistic-regression classifier over length-normalized bag-of-token counts (full, untruncated sequences); It reaches 99.1\% on normalized R2, 99.0\% on R3, and 94.7\% on R1. Architecture is therefore almost fully recoverable from the normalized VEX sequences, and more so than from the disassembly. The leakage result damages the premise behind H1, which assumed that IR would be more architecture-agnostic than disassembly, but does not directly explain the cross-architecture scores. The high accuracy means that the signal is present, not that the encoder uses it. Normalized VEX sequences remain architecture identifiable, so IR as normalized does not eliminate architecture-specific signal.
+
+\begin{table}[H]
+\caption{Architecture Classifier Accuracy from Token Sequences}
+\label{tab:leakage}
+\centering
+\small
+\begin{tabular}{|l|c|c|}
+\hline
+\textbf{Input} & \textbf{Accuracy} & \textbf{Chance} \\ \hline
+R1 (disassembly) & 94.7\% & 50.2\% \\ \hline
+R2 (VEX, normalized) & 99.1\% & 50.2\% \\ \hline
+R3 (VEX + CFG, normalized) & 99.0\% & 50.2\% \\ \hline
+\end{tabular}
+\end{table}
+
+\subsection{Error Analysis}\label{sec:res-err}
+\textbf{Function size:} Figure~\ref{fig:size} shows Recall@1 by function-size bucket for each representation. Recall@1 falls with size for every representation (pooled over settings, from the smallest to the largest bucket: R0 0.344 to 0.109, R1 0.565 to 0.374, R2 0.420 to 0.147, R3 0.411 to 0.139). R1 degrades least, by 19.1 points, and R2 and R3 degrade by 27.3 and 27.2 points. R2 and R3 fall by 14 points between the 0--127 and 128--255 byte buckets, whereas R1 falls by 3 points. R1's lead over R2 is 14.5 points in the smallest bucket, peaks at 29.9 points at 256--511 bytes, and is 22.7 points in the largest. R2 and R3 are above R0 in the smallest and the two largest buckets, and 0.9 to 2.9 points below it in the 128--511 byte buckets. The sharp early drop of R2 and R3 aligns with truncation setting in (a 512-token prefix covers roughly the first 80 bytes at median expansion).
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  width=\columnwidth, height=5.6cm,
+  symbolic x coords={0-127,128-255,256-511,512-1023,1024+},
+  xtick=data, ymin=0, ymax=0.65,
+  xlabel={Function size (bytes)}, ylabel={Recall@1},
+  legend pos=north east, legend style={font=\scriptsize},
+  xticklabel style={font=\scriptsize, rotate=20, anchor=east}, tick label style={font=\small},
+  ylabel style={font=\small}, xlabel style={font=\small}, grid=major, grid style={gray!25},
+]
+\addplot+[mark=square*] coordinates {(0-127,0.344) (128-255,0.289) (256-511,0.245) (512-1023,0.154) (1024+,0.109)};
+\addplot+[mark=*] coordinates {(0-127,0.565) (128-255,0.535) (256-511,0.534) (512-1023,0.491) (1024+,0.374)};
+\addplot+[mark=triangle*] coordinates {(0-127,0.420) (128-255,0.280) (256-511,0.235) (512-1023,0.206) (1024+,0.147)};
+\addplot+[mark=diamond*] coordinates {(0-127,0.411) (128-255,0.274) (256-511,0.216) (512-1023,0.181) (1024+,0.139)};
+\legend{R0,R1,R2,R3}
+\end{axis}
+\end{tikzpicture}
+\caption{Recall@1 by function size for each representation, pooled over settings (pool = 4,000). Queries per bucket: 9,694; 13,348; 14,090; 10,223; 8,577.}
+\label{fig:size}
+\end{figure}
+
+\textbf{Optimization level and inlining:} We did not label inlined functions directly, so we use the difference between the cross-optimization and cross-compiler scores as a proxy. In absolute points, the drop in O3 is roughly the same for every representation, about 24 to 28 points. In relative terms, R2 and R3 lose far more. They keep only about 27 to 28\% of their cross-compiler score, versus 56\% for R1. \textbf{Truncation:} Only 7.2\% of R2 and 6.7\% of R3 test sequences fit within 512 tokens (Table~\ref{tab:length}). On these queries R2 scores 0.607 and R3 0.608, against 0.655 for R1 and 0.418 for R0. The R1 lead over R2 shrinks from 22.6--26.9 points on all queries to 15.4 points in cross-optimization, 6.0 in cross-compiler, and $-0.8$ in cross-architecture (R2 slightly ahead), 4.8 points pooled. On the remaining, truncated queries R2 scores 0.241 and R3 0.227, against 0.500 for R1. R3 and R2 are within 1.1 points everywhere on the subset. No confidence intervals were computed for this subset.
+
+%==============================================================
+\section{Discussion}\label{sec:discussion}
+%==============================================================
+Our results address whether input representation, isolated from model and pipeline, changes learned BCSD performance. Normalized disassembly (R1) was the strongest input in every setting, leading linear VEX IR (R2) by 22.6 to 26.9 Recall@1 points, so H1 was not supported, and control-flow tokens (R3) did not improve on R2. These comparisons, however, are confounded by input length: about 93\% of IR test sequences were truncated at 512 tokens, against 23\% of R1 sequences. We first interpret the H1 result (Section~\ref{sec:disc-h1}), then consider when IR helps (Section~\ref{sec:disc-when}), the role of control-flow structure (Section~\ref{sec:disc-cfg}), practical implications (Section~\ref{sec:disc-impl}), and close with limitations (Section~\ref{sec:limitations}).
+
+\subsection{Hypothesis}\label{sec:disc-h1}
+H1 predicted that IR would outperform disassembly in the cross-architecture setting and offer little advantage in same-architecture settings. The data do not support it. R2 $-$ R1 was negative in every setting ($-0.252$, $-0.269$, and $-0.226$), with every interval excluding zero. One part of the predicted pattern does appear: the R1 lead is smallest in the cross-architecture setting, and that interval does not overlap the other two. The change is about three to four points in size, not a change in sign. R2 also exceeds raw bytes only in the cross-architecture setting (0.320 versus 0.215), which suggests that lifting contributes something specific to cross-architecture matching, though not enough to reach disassembly. On the untruncated subset, the R1 $-$ R2 gap orders as H1 predicts (15.4, 6.0, and $-0.8$ points), but no intervals were computed there and the subset is small and selected, so we treat this as suggestive only.
+
+We see three possible explanations, none of which we tested directly. First, and most likely, truncation: the median R2 input keeps about 30\% of the function, while R1 sees most of it. The gap collapsing on untruncated queries, and the 14-point drop of R2 and R3 between the two smallest size buckets (against 3 points for R1), are consistent with this. Second, the premise of H1 did not hold in our setup: normalized VEX was more architecture-identifiable than normalized disassembly (99.1\% versus 94.7\%, Section~\ref{sec:res-leak}). Third, the training objective may close the gap for R1 on its own. Positive pairs are drawn from any two builds, and 16 of the 28 possible build pairs per function differ in architecture, so most positives are cross-architecture pairs and the encoder can learn to align x86-64 and AArch64 tokens directly. These conclusions rest on a single seed and 3,000 training steps, and the intervals capture query sampling only.
+
+\subsection{When and Why IR Helps}\label{sec:disc-when}
+IR came closest to disassembly in the cross-architecture setting, where the R1 lead was smallest, R2 exceeded raw bytes, and R2 slightly led R1 on the untruncated subset. It fared worst in cross-optimization, where R2 (0.095) scored below raw bytes (0.125) and kept only about 27\% of its cross-compiler score, against 56\% for R1 and about 35\% for R0. By function size, R2 was closest to R1 on the smallest functions (a 14.5-point gap), furthest at 256--511 bytes (29.9 points), and 22.7 points behind in the largest bucket.
+
+\textbf{Length.} R2 sequences are about nine times longer than R1 sequences (median 1,690 versus 189 tokens). On truncated queries R2 scores 0.241 against 0.500 for R1, while on the untruncated subset it scores 0.607 against 0.655. This subset is not a clean control: it consists mostly of small functions, which are easier for every representation, and R1 itself rises from 0.505 on all queries to 0.655 on the subset. It therefore controls for truncation only partly and also changes the mix of functions. The length-matched ablation we did not run would be needed to separate the two.
+
+\textbf{Normalization.} Despite the aim of abstraction, the R2 vocabulary (1,985 tokens) is more than twice that of R1 (828). We suspect that keeping operation widths produces architecture-specific patterns (for example, the mix of 32-bit and 64-bit operations), and that flag-class writes and the number of VEX statements per instruction also differ by ISA; any of these could explain the classifier's 99\% accuracy. VEX's statement-level expansion also spends much of the token budget on register reads and writes rather than on what the function computes. These are hypotheses, and varying normalization strength would test them.
+
+\textbf{Prior work.} VexIR2Vec \cite{venkatakeerthy2025vexir2vec} reports strong cross-architecture results with VEX, but it embeds whole functions rather than a 512-token prefix and uses a different model, so our results do not contradict it. They suggest instead that the benefit of IR depends on an encoder that sees the full sequence. FASER \cite{collyer2023faserbinarycodesimilarity} paired its IR with a long-document transformer, which is consistent with long inputs being a requirement for IR-based BCSD. Our results also confirm that SAFE- and jTrans-style normalized assembly \cite{massarelli2019safe,wang2022jtrans} is a strong baseline when model capacity is fixed. Finally, cross-optimization was the hardest setting for every representation: O0 and O3 differ in structure and inlining, whereas builds for two architectures at the same optimization level preserve much of the function's structure. % VERIFY: check whether Kim et al. (BinKit) report the same ordering before claiming consistency.
+
+\subsection{Contribution of CFG Structure}\label{sec:disc-cfg}
+Adding block-boundary and successor tokens (R3) did not change Recall@1 relative to R2 in the cross-optimization ($+0.007$, $d_z=0.02$) and cross-compiler ($+0.006$, interval including zero) settings, and reduced it in the cross-architecture setting ($-0.052$, CI $[-0.058, -0.045]$, $d_z=-0.11$). On the untruncated subset R3 and R2 are within 1.1 points everywhere, including cross-architecture, so the cross-architecture drop appears only on truncated inputs, and even complete inputs gained nothing measurable from the control-flow tokens.
+
+We see several possible reasons, all untested. The most specific concerns traversal order under truncation. R3 serializes blocks depth-first from the entry block, whereas R2 follows address order, so a truncated R3 prefix follows one path deep into the function and covers different code than the R2 prefix. Successor order (fall-through versus taken branch) and block layout differ between ISAs, so the retained prefixes of an x86-64 build and an AArch64 build may cover different parts of the same function. This would hurt cross-architecture matching but not same-architecture matching, which matches the observed pattern, and the address-order ablation we did not run would test it directly. Second, the added tokens lengthen sequences (median 1,762 versus 1,690, about 4\%), a small further loss of budget. Third, pyvex ends blocks at calls and at the instruction limit (Section~\ref{sec:lifting}), and these splits may differ by ISA. Finally, serialized successor tokens may not expose structure that a mean-pooled transformer can use; a graph model would test this. Unresolved indirect jumps are not a cause, since functions containing them were excluded.
+
+\subsection{Practical Implications}\label{sec:disc-impl}
+An IR input has costs. Lifting with pyvex failed on 0.6\% of x86-64 function builds and none on AArch64, and unresolved indirect jumps excluded a further 4.0\% and 2.3\% (Section~\ref{sec:res-cov}). Lifting also adds a preprocessing step per binary. At a 512-token context, these costs were not repaid in any setting: IR's only measurable gain was over raw bytes, in the cross-architecture setting. For deployments limited to a single ISA, the results favor normalized disassembly, since IR scored below even raw bytes there. For cross-ISA matching with a short-context encoder, disassembly was also the better choice. IR may become competitive only with a context long enough to hold full functions, which the untruncated subset hints at but does not establish, and its sequences are about nine times longer, so attention cost grows accordingly.
+
+More generally, comparisons that change representation and model together cannot attribute gains to either. Our design shows one way to separate them: hold the model, training, data, and metrics fixed and vary only the input. We encourage future BCSD work that proposes a new representation to report such a control.
+
+\subsection{Limitations}\label{sec:limitations}
+Several limitations constrain the scope of our results.
+
+\textbf{One lifter:} We used VEX through pyvex. Results may not transfer to other IRs such as radare2 ESIL or Ghidra P-code, and VEX may understate the cross-architecture benefit of IR.
+
+\textbf{One model family:} We used a 6-layer transformer encoder trained from scratch. Graph models, larger models, or pretrained models might respond differently to the same inputs.
+
+\textbf{Corpus and architectures:} We used a BinKit subset of 50 projects, x86-64 and AArch64, GCC 8.2.0 and Clang 8.0, and O0 and O3, without obfuscation. We did not test other ISA pairs, intermediate optimization levels, or the combined all-axes setting.
+
+\textbf{Sequence length:} The 512-token cap truncated 92.8\% of R2 and 93.3\% of R3 test sequences, against 23.2\% of R1, and the median R2 sequence is cut to about 30\% of its length. This is the largest threat to our conclusions about IR. The R1 advantage may reflect input completeness and not representation, and we did not rerun with a longer context.
+
+\textbf{Ground-truth noise:} Function inlining breaks the one-to-one correspondence between source and binary functions \cite{jia2023inlining}, particularly at O3, so absolute scores are likely understated. We did not measure inlining directly, and the error analysis uses the cross-optimization drop as a proxy. In absolute terms that drop is similar across representations (23.7 to 27.6 points), consistent with a shared noise floor. In relative terms it is not (R2 and R3 keep 27 to 28\% of their cross-compiler score, R1 keeps 56\%), most likely because of truncation rather than inlining, though the two cannot be separated here. The coverage rule removes functions missing from any build, which removes fully inlined functions, but partial inlining, where callee code is merged into a caller, remains.
+
+\textbf{No ablations:} We did not run the planned length-matched (R2 truncated to the R1 median length) and R3 address-order ablations, and we did not rerun the IR conditions with a longer context window, because of time constraints. The effects of input length and of serialization order on the IR results are therefore untested.
+
+\textbf{Statistical power:} Every condition was trained with a single seed and for a fixed budget of 3,000 steps, so training variance is not estimated (time constraints did not allow additional seeds), and the confidence intervals capture query sampling only. Queries from the same function and program are correlated, which makes the intervals optimistic. This limits our ability to detect small effects, especially in the ablations.
+
+\textbf{Pool size:} The test configurations hold fewer than 10,000 functions, so we use a 4,000-function pool, and scores are not directly comparable with prior work that uses larger pools.
+
+\textbf{Coverage rule:} Results apply to functions that all four representations could produce, not the full corpus. Exclusion rates were similar for the two architectures (34.1\% and 33.3\%), but the rule's design likely under-represents four kinds of function: those with jump tables, which are often switch-heavy and larger; those inlined away at O3, which lack a complete set of builds and so bias the corpus toward functions that survive optimization; small wrappers below the 10-instruction filter; and aliased functions.
+
+\textbf{Architecture-flavored IR:} A classifier recovered the source architecture from normalized R2 and R3 sequences with 99.1\% and 99.0\% accuracy, against 94.7\% for R1 (chance 50.2\%). Under our normalization, VEX was therefore less architecture-neutral than normalized disassembly. High accuracy shows that the signal is present, not that the encoder relies on it, but it means our cross-architecture comparison tests VEX as normalized here, not an architecture-neutral IR. Likely sources, which we did not isolate, are operation widths, the pattern of flag-class writes, and the number of statements per instruction.
+
+%==============================================================
+\section{Conclusion and Future Work}\label{sec:conclusion}
+%==============================================================
+Prior work on learned binary code similarity detection introduces new input representations together with new models and training pipelines, so reported gains cannot be attributed to representation alone. We isolated the representation by holding the model, training procedure, data, and metrics fixed and comparing raw bytes, normalized disassembly, linear VEX IR, and VEX IR with CFG structure under cross-optimization, cross-compiler, and cross-architecture conditions. H1 was not supported: linear VEX IR trailed normalized disassembly by 22.6 to 26.9 Recall@1 points in every setting, though the gap was smallest in cross-architecture matching. Adding control-flow tokens changed Recall@1 by less than one point in the same-architecture settings and reduced it by 5.2 points across architectures.
+
+These results suggest that representation effects in learned BCSD cannot be separated from sequence length. Under a fixed 512-token budget, compact normalized disassembly outperforms lifted IR, and any cross-architecture benefit of VEX depends on an encoder that sees complete functions. We also contribute a documented VEX normalization specification and a controlled protocol that future work can reuse to test new representations without changing the model.
+
+Each limitation in Section~\ref{sec:limitations} suggests a follow-up study.
+
+\textbf{Other lifters:} Repeating the comparison with radare2 ESIL, as used by FASER, or Ghidra P-code would test whether our findings depend on VEX and whether VEX understates the cross-architecture benefit of IR.
+
+\textbf{Length-controlled and ablation runs:} Rerunning R2 and R3 with a longer context, and the length-matched and serialization-order ablations we left out, would show how much of the R1 advantage comes from input truncation.
+
+\textbf{Other models:} GNNs, larger models, and pretrained encoders may use the same inputs differently. A graph model would also allow direct comparison between injecting control flow as tokens (R3) and processing it as a graph.
+
+\textbf{Normalization strength:} We fixed one normalization scheme. Varying how aggressively constants, flags, and operation widths are normalized would show how much of any IR effect depends on those choices.
+
+\textbf{Generalization across pairs and corpora:} We tested one ISA pair on one BinKit subset. Other pairs (such as x86-64 and 32-bit ARM or RISC-V), other projects, and training on one compilation pair while testing on another would test generality.
+
+\textbf{Combined and harder settings:} We dropped the all-axes setting for scope. Varying optimization, compiler, and architecture at once, and adding obfuscated builds, would approximate more realistic conditions.
+
+\textbf{Ground-truth quality:} Handling inlined functions explicitly \cite{jia2023inlining} would reduce label noise and make absolute scores easier to interpret.
+
+%==============================================================
+\section{AI Usage}\label{sec:ai-usage}
+%==============================================================
+
+Claude Sonnet 5.5 was used to help summarize the results and discussion sections, and to help edit the text for clarity and conciseness. The author verified the accuracy of all content and is solely responsible for the final discussion and analysis.
+
+%==============================================================
+% References, in order of first citation.
+%==============================================================
+\begin{thebibliography}{00}
+
+\bibitem{CHANG20254345}
+S.~Chang, B.~Cui, and S.~Feng, ``Binary code similarity detection: Retrospective review and future directions,'' \emph{Comput., Mater. Continua}, vol.~85, no.~3, pp. 4345--4374, 2025, doi: 10.32604/cmc.2025.070195.
+
+\bibitem{venkatakeerthy2025vexir2vec}
+S.~VenkataKeerthy \emph{et al.}, ``VexIR2Vec: An architecture-neutral embedding framework for binary similarity,'' \emph{ACM Trans. Softw. Eng. Methodol.}, Feb. 2025.
+
+\bibitem{collyer2023faserbinarycodesimilarity}
+J.~Collyer, T.~Watson, I.~Phillips, ``FASER: Binary code similarity search through the use of intermediate representations,'' \emph{arXiv:2310.03605} 2023.
+
+\bibitem{wang2022jtrans}
+H.~Wang \emph{et al.}, ``jTrans: Jump-aware transformer for binary code similarity detection,'' in \emph{Proc. ACM ISSTA}, 2022.
+
+\bibitem{kim2022binkit}
+D.~Kim \emph{et al.}, ``Revisiting binary code similarity analysis using interpretable feature engineering and lessons learned,'' \emph{IEEE Trans. Softw. Eng.}, 2022.
+
+\bibitem{xu2017gemini}
+X.~Xu \emph{et al.}, ``Neural network-based graph embedding for cross-platform binary code similarity detection,'' in \emph{Proc. ACM CCS}, 2017.
+
+\bibitem{massarelli2019safe}
+L.~Massarelli \emph{et al.}, ``SAFE: Self-attentive function embeddings for binary similarity,'' in \emph{Proc. DIMVA}, 2019.
+
+\bibitem{ding2019asm2vec}
+S.~H.~H. Ding, B.~C.~M. Fung, and P.~Charland, ``Asm2Vec: Boosting static representation robustness for binary clone search against code obfuscation and compiler optimization,'' in \emph{Proc. IEEE Symp. Security and Privacy}, 2019.
+
+\bibitem{li2021palmtree}
+X.~Li, Y.~Qu, and H.~Yin, ``PalmTree: Learning an assembly language model for instruction embedding,'' in \emph{Proc. ACM CCS}, 2021.
+
+\bibitem{zuo2019innereye}
+F.~Zuo \emph{et al.}, ``Neural machine translation inspired binary code similarity comparison beyond function pairs,'' in \emph{Proc. NDSS}, 2019.
+
+\bibitem{nethercote2007valgrind}
+N.~Nethercote and J.~Seward, ``Valgrind: A framework for heavyweight dynamic binary instrumentation,'' in \emph{Proc. ACM PLDI}, 2007.
+
+\bibitem{shoshitaishvili2016}
+Y.~Shoshitaishvili \emph{et al.}, ``SoK: (State of) the art of war: Offensive techniques in binary analysis,'' in \emph{Proc. IEEE Symp. Security and Privacy}, 2016.
+
+\bibitem{shang2024binarycodesimilaritydetection}
+X.~Shang \emph{et al.}, ``Binary code similarity detection via graph contrastive learning on intermediate representations,'' arXiv:2410.18561, 2024.
+
+\bibitem{marcelli2022}
+A.~Marcelli \emph{et al.}, ``How machine learning is solving the binary function similarity problem,'' in \emph{Proc. USENIX Security Symp.}, 2022.
+
+\bibitem{haq2021}
+I.~U. Haq and J.~Caballero, ``A survey of binary code similarity,'' \emph{ACM Comput. Surv.}, vol.~54, no.~3, 2021.
+
+\bibitem{allamanis2019}
+M.~Allamanis, ``The adverse effects of code duplication in machine learning models of code,'' in \emph{Proc. ACM Onward!}, 2019.
+
+\bibitem{jia2023inlining}
+Z.~Jia \emph{et al.}, ``1-to-1 or 1-to-n? Investigating the effect of function inlining on binary similarity analysis,'' \emph{ACM Trans. Softw. Eng. Methodol.}, 2023.
+
+\bibitem{pei2020trex}
+K.~Pei \emph{et al.}, ``Trex: Learning execution semantics from micro-traces for binary similarity,'' arXiv preprint, 2020.
+
+\bibitem{angrdocs}
+angr Project, ``pyvex and archinfo documentation,'' GitHub. [Online]. Available: \url{https://github.com/angr}
+
+\bibitem{gao2021gradcache}
+L.~Gao, Y.~Zhang, J.~Han, and J.~Callan, ``Scaling deep contrastive learning batch size under memory limited setup,'' in \emph{Proc. 6th Workshop on Representation Learning for NLP (RepL4NLP)}, 2021, arXiv:2101.06983.
+
+\end{thebibliography}
+
+\end{document}
