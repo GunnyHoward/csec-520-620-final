@@ -36,7 +36,7 @@ train:
   steps: 3000             # same for every condition (compute-limited budget; report as a limitation)
   micro_batch: 96         # per-GPU-pass size; scripts/check_gpu.py finds the largest that fits your card
   grad_checkpoint: false  # true = less VRAM, ~30% slower
-  batch: 64              # effective batch via GradCache
+  batch: 128              # effective batch via GradCache
   lr: 1.0e-4
   warmup: 300
   temperature: 0.07
